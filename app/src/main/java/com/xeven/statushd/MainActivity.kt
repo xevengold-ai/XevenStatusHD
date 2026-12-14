@@ -43,6 +43,7 @@ class MainActivity : ComponentActivity() {
     private var selectedPhoto: Uri? = null
     private var transformer: Transformer? = null
     private var outputFile: File? = null
+    private val completedVideoParts = mutableListOf<File>()
     private val worker = Executors.newSingleThreadExecutor()
 
     private val pickVideo = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
@@ -110,7 +111,7 @@ class MainActivity : ComponentActivity() {
             setPadding(12, 20, 12, 20)
         }
         val note = TextView(this).apply {
-            text = "Pemrosesan dilakukan di perangkat. Video ditargetkan maksimal 1080p tanpa memperbesar sumber beresolusi rendah. Foto disimpan JPEG kualitas 94 dengan sisi maksimal 3072 px. WhatsApp dapat mengompres ulang saat status diunggah."
+            text = "Pemrosesan dilakukan di perangkat. Video dibagi otomatis menjadi bagian maksimal 30 detik dan ditargetkan maksimal 1080p tanpa memperbesar sumber beresolusi rendah. Foto disimpan JPEG kualitas 94 dengan sisi maksimal 3072 px. WhatsApp dapat mengompres ulang saat status diunggah."
             textSize = 11f
             setTextColor(0xFF9CA3AF.toInt())
             gravity = Gravity.CENTER
@@ -144,30 +145,61 @@ class MainActivity : ComponentActivity() {
         return folder
     }
 
+
     private fun compressVideo() {
         val uri = selectedVideo ?: return
         try {
-            outputFile = File(outputFolder(), "Xeven_Video_${System.currentTimeMillis()}.mp4")
-            setBusy(true, "Sedang memproses video…\nWaktu proses bergantung pada durasi dan kemampuan HP.")
-            // Keep the source height when it is below 1080p; never upscale a small video.
+            setBusy(true, "Menganalisis video…")
+            completedVideoParts.clear()
             val retriever = MediaMetadataRetriever()
-            val targetHeight = try {
+            val durationMs: Long
+            val targetHeight: Int
+            try {
                 retriever.setDataSource(this, uri)
+                durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                    ?.toLongOrNull() ?: throw IllegalStateException("Durasi video tidak terbaca")
                 val sourceHeight = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
                     ?.toIntOrNull() ?: 1080
-                sourceHeight.coerceAtMost(1080).coerceAtLeast(240)
+                targetHeight = sourceHeight.coerceAtMost(1080).coerceAtLeast(240)
             } finally {
                 retriever.release()
             }
-            val edited = EditedMediaItem.Builder(MediaItem.fromUri(uri))
+            if (durationMs <= 0L) throw IllegalStateException("Durasi video tidak valid")
+            val partDurationMs = 30_000L
+            val totalParts = ((durationMs + partDurationMs - 1) / partDurationMs).toInt()
+            status.text = "Video berdurasi " + (durationMs / 1000) + " detik. Akan dibagi menjadi " + totalParts + " bagian (maksimal 30 detik per bagian)…"
+            exportVideoPart(uri, 0L, minOf(partDurationMs, durationMs), 1, totalParts, durationMs, targetHeight)
+        } catch (e: Exception) {
+            setBusy(false, "Tidak dapat memulai pemrosesan video: " + e.localizedMessage)
+        }
+    }
+
+    private fun exportVideoPart(
+        uri: Uri,
+        startMs: Long,
+        endMs: Long,
+        partNumber: Int,
+        totalParts: Int,
+        durationMs: Long,
+        targetHeight: Int
+    ) {
+        try {
+            status.text = "Memproses bagian " + partNumber + " dari " + totalParts + "…"
+            val file = File(outputFolder(), "Xeven_Video_" + System.currentTimeMillis() + "_Part" + partNumber + ".mp4")
+            val clipping = MediaItem.ClippingConfiguration.Builder()
+                .setStartPositionMs(startMs)
+                .setEndPositionMs(endMs)
+                .build()
+            val mediaItem = MediaItem.Builder()
+                .setUri(uri)
+                .setClippingConfiguration(clipping)
+                .build()
+            val edited = EditedMediaItem.Builder(mediaItem)
                 .setEffects(Effects(emptyList(), listOf(Presentation.createForHeight(targetHeight))))
                 .build()
-            // Request high-quality H.264 for status sharing. Device encoders may clamp this value.
             val encoderFactory = DefaultEncoderFactory.Builder(this)
                 .setRequestedVideoEncoderSettings(
-                    VideoEncoderSettings.Builder()
-                        .setBitrate(8_000_000)
-                        .build()
+                    VideoEncoderSettings.Builder().setBitrate(8_000_000).build()
                 )
                 .build()
 
@@ -177,17 +209,42 @@ class MainActivity : ComponentActivity() {
                 .setEncoderFactory(encoderFactory)
                 .addListener(object : Transformer.Listener {
                     override fun onCompleted(composition: Composition, exportResult: ExportResult) {
-                        setBusy(false, "Video selesai ✓\nUkuran hasil: ${formatSize(outputFile?.length() ?: 0)}")
-                        shareResult()
+                        completedVideoParts.add(file)
+                        if (partNumber < totalParts) {
+                            val nextStart = endMs
+                            val nextEnd = minOf(nextStart + 30_000L, durationMs)
+                            exportVideoPart(uri, nextStart, nextEnd, partNumber + 1, totalParts, durationMs, targetHeight)
+                        } else {
+                            setBusy(false, "Video selesai ✓\nBerhasil dibuat menjadi " + completedVideoParts.size + " bagian. Pilih bagian yang ingin dikirim ke Status WhatsApp.")
+                            showVideoParts()
+                        }
                     }
-                    override fun onError(composition: Composition, exportResult: ExportResult, exportException: androidx.media3.transformer.ExportException) {
-                        outputFile?.delete()
-                        setBusy(false, "Kompresi video gagal. ${exportException.message ?: "Format mungkin tidak didukung."}")
+
+                    override fun onError(
+                        composition: Composition,
+                        exportResult: ExportResult,
+                        exportException: androidx.media3.transformer.ExportException
+                    ) {
+                        file.delete()
+                        setBusy(false, "Gagal memproses bagian " + partNumber + ". " + (exportException.message ?: "Format mungkin tidak didukung."))
                     }
                 }).build()
-            transformer?.start(edited, outputFile!!.absolutePath)
+            transformer?.start(edited, file.absolutePath)
         } catch (e: Exception) {
-            setBusy(false, "Tidak dapat memulai kompresi: ${e.localizedMessage}")
+            setBusy(false, "Gagal memproses bagian " + partNumber + ": " + e.localizedMessage)
+        }
+    }
+
+    private fun showVideoParts() {
+        val parts = completedVideoParts.toList()
+        if (parts.isEmpty()) return
+        val labels = parts.mapIndexed { index, file ->
+            "Bagian " + (index + 1) + " dari " + parts.size + "  •  " + formatSize(file.length())
+        }
+        AlertDialogBuilder.show(this, labels) { index ->
+            outputFile = parts[index]
+            status.text = "Dipilih: bagian " + (index + 1) + " dari " + parts.size + "\nMengirim ke WhatsApp…"
+            shareResult()
         }
     }
 
