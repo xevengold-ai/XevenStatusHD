@@ -298,34 +298,56 @@ class MainActivity : ComponentActivity() {
 
     private fun compressPhoto() {
         val uri = selectedPhoto ?: return
-        setBusy(true, "Membaca foto…")
+        setBusy(true, "Menyiapkan foto dengan kualitas asli…")
         worker.execute {
             var bitmap: Bitmap? = null
             var tempFile: File? = null
             try {
-                val decodedBitmap = decodePhoto(uri)
-                bitmap = decodedBitmap
+                val sourceMime = contentResolver.getType(uri)?.lowercase().orEmpty()
+                val preserveOriginal = sourceMime == "image/jpeg" || sourceMime == "image/png"
                 val folder = outputFolder()
-                tempFile = File(folder, "Xeven_Foto_${System.currentTimeMillis()}.jpg.tmp")
-                val finalFile = File(folder, tempFile.name.removeSuffix(".tmp"))
-                tempFile.outputStream().buffered().use { out ->
-                    if (!decodedBitmap.compress(Bitmap.CompressFormat.JPEG, 96, out)) {
-                        throw IllegalStateException("Encoder JPEG tidak dapat menyimpan foto")
+                val extension = when (sourceMime) {
+                    "image/png" -> "png"
+                    "image/jpeg" -> "jpg"
+                    else -> "jpg"
+                }
+                val finalFile = File(folder, "Xeven_Foto_${System.currentTimeMillis()}.$extension")
+                if (preserveOriginal) {
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        finalFile.outputStream().buffered().use { output -> input.copyTo(output) }
+                    } ?: throw IllegalStateException("File foto tidak dapat dibaca")
+                    if (!finalFile.exists() || finalFile.length() == 0L) {
+                        throw IllegalStateException("File foto asli kosong")
                     }
-                    out.flush()
-                }
-                if (finalFile.exists()) finalFile.delete()
-                if (!tempFile.renameTo(finalFile)) {
-                    tempFile.copyTo(finalFile, overwrite = true)
-                    tempFile.delete()
-                }
-                if (!finalFile.exists() || finalFile.length() == 0L) {
-                    throw IllegalStateException("File hasil foto kosong")
-                }
-                outputFile = finalFile
-                runOnUiThread {
-                    setBusy(false, "Foto berhasil ✓\nResolusi: ${decodedBitmap.width} × ${decodedBitmap.height}\nUkuran: ${formatSize(finalFile.length())}")
-                    shareResult()
+                    outputFile = finalFile
+                    runOnUiThread {
+                        setBusy(false, "Foto siap ✓\nFile JPEG/PNG asli dipertahankan tanpa kompresi ulang.\nUkuran: ${formatSize(finalFile.length())}")
+                        shareResult()
+                    }
+                } else {
+                    val decodedBitmap = decodePhoto(uri)
+                    bitmap = decodedBitmap
+                    tempFile = File(folder, "Xeven_Foto_${System.currentTimeMillis()}.jpg.tmp")
+                    val convertedFile = File(folder, tempFile.name.removeSuffix(".tmp"))
+                    tempFile.outputStream().buffered().use { out ->
+                        if (!decodedBitmap.compress(Bitmap.CompressFormat.JPEG, 98, out)) {
+                            throw IllegalStateException("Encoder JPEG tidak dapat menyimpan foto")
+                        }
+                        out.flush()
+                    }
+                    if (convertedFile.exists()) convertedFile.delete()
+                    if (!tempFile.renameTo(convertedFile)) {
+                        tempFile.copyTo(convertedFile, overwrite = true)
+                        tempFile.delete()
+                    }
+                    if (!convertedFile.exists() || convertedFile.length() == 0L) {
+                        throw IllegalStateException("File hasil foto kosong")
+                    }
+                    outputFile = convertedFile
+                    runOnUiThread {
+                        setBusy(false, "Foto berhasil ✓\nResolusi: ${decodedBitmap.width} × ${decodedBitmap.height}\nJPEG kualitas 98.\nUkuran: ${formatSize(convertedFile.length())}")
+                        shareResult()
+                    }
                 }
             } catch (e: Exception) {
                 tempFile?.delete()
@@ -351,7 +373,11 @@ class MainActivity : ComponentActivity() {
         val file = outputFile ?: return
         if (!file.exists()) return
         val uri = FileProvider.getUriForFile(this, "$packageName.provider", file)
-        val mime = if (file.extension.equals("mp4", true)) "video/mp4" else "image/jpeg"
+        val mime = when (file.extension.lowercase()) {
+            "mp4" -> "video/mp4"
+            "png" -> "image/png"
+            else -> "image/jpeg"
+        }
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = mime
             putExtra(Intent.EXTRA_STREAM, uri)
