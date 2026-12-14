@@ -146,7 +146,7 @@ class MainActivity : ComponentActivity() {
             outputFile = File(outputFolder(), "Xeven_Video_${System.currentTimeMillis()}.mp4")
             setBusy(true, "Sedang memproses video…\nWaktu proses bergantung pada durasi dan kemampuan HP.")
             val edited = EditedMediaItem.Builder(MediaItem.fromUri(uri))
-                .setEffects(Effects(emptyList<Effect>(), listOf(Presentation.createForHeight(720))))
+                .setEffects(Effects(emptyList(), listOf(Presentation.createForHeight(720))))
                 .build()
             transformer = Transformer.Builder(this)
                 .addListener(object : Transformer.Listener {
