@@ -4,6 +4,8 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
+import android.graphics.ImageDecoder
+import android.os.Build
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Bundle
@@ -111,7 +113,7 @@ class MainActivity : ComponentActivity() {
             setPadding(12, 20, 12, 20)
         }
         val note = TextView(this).apply {
-            text = "Pemrosesan dilakukan di perangkat. Video dibagi otomatis menjadi bagian maksimal 30 detik dan ditargetkan maksimal 1080p tanpa memperbesar sumber beresolusi rendah. Foto disimpan JPEG kualitas 94 dengan sisi maksimal 3072 px. WhatsApp dapat mengompres ulang saat status diunggah."
+            text = "Pemrosesan dilakukan di perangkat. Video dibagi otomatis menjadi bagian maksimal 30 detik dan ditargetkan maksimal 1080p tanpa memperbesar sumber beresolusi rendah. Foto disimpan JPEG kualitas 96 dengan sisi maksimal 3072 px. WhatsApp dapat mengompres ulang saat status diunggah."
             textSize = 11f
             setTextColor(0xFF9CA3AF.toInt())
             gravity = Gravity.CENTER
@@ -199,7 +201,7 @@ class MainActivity : ComponentActivity() {
                 .build()
             val encoderFactory = DefaultEncoderFactory.Builder(this)
                 .setRequestedVideoEncoderSettings(
-                    VideoEncoderSettings.Builder().setBitrate(8_000_000).build()
+                    VideoEncoderSettings.Builder().setBitrate(12_000_000).build()
                 )
                 .build()
 
@@ -248,46 +250,89 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun decodePhoto(uri: Uri): Bitmap {
+        if (Build.VERSION.SDK_INT >= 28) {
+            val source = ImageDecoder.createSource(contentResolver, uri)
+            return ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                val width = info.size.width
+                val height = info.size.height
+                val scale = minOf(1.0, 3072.0 / maxOf(width, height))
+                val targetWidth = (width * scale).toInt().coerceAtLeast(1)
+                val targetHeight = (height * scale).toInt().coerceAtLeast(1)
+                decoder.setTargetSize(targetWidth, targetHeight)
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                decoder.isMutableRequired = false
+            }
+        }
+
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+            ?: throw IllegalStateException("File foto tidak dapat dibaca")
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+            throw IllegalStateException("Format foto tidak dikenali")
+        }
+        var sample = 1
+        while (bounds.outWidth / sample > 3072 || bounds.outHeight / sample > 3072) sample *= 2
+        val bitmap = contentResolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample })
+        } ?: throw IllegalStateException("Foto gagal didekode")
+        return try {
+            val exif = contentResolver.openInputStream(uri)?.use { ExifInterface(it) }
+            val degrees = exif?.rotationDegrees?.toFloat() ?: 0f
+            val flipped = exif?.isFlipped == true
+            if (degrees == 0f && !flipped) bitmap
+            else {
+                val matrix = Matrix().apply {
+                    if (degrees != 0f) postRotate(degrees)
+                    if (flipped) postScale(-1f, 1f)
+                }
+                Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true).also {
+                    if (it !== bitmap) bitmap.recycle()
+                }
+            }
+        } catch (_: Exception) {
+            // Some providers do not expose EXIF streams; keep the decoded image instead of failing.
+            bitmap
+        }
+    }
+
     private fun compressPhoto() {
         val uri = selectedPhoto ?: return
-        setBusy(true, "Sedang mengompres foto…")
+        setBusy(true, "Membaca foto…")
         worker.execute {
+            var bitmap: Bitmap? = null
+            var tempFile: File? = null
             try {
-                val resolver = contentResolver
-                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-                    ?: throw IllegalStateException("Foto tidak dapat dibuka")
-                var sample = 1
-                while (bounds.outWidth / sample > 3072 || bounds.outHeight / sample > 3072) sample *= 2
-                val options = BitmapFactory.Options().apply { inSampleSize = sample }
-                var bitmap = resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
-                    ?: throw IllegalStateException("Format foto tidak didukung")
-                try {
-                    // Respect EXIF rotation and mirrored orientations.
-                    val exif = resolver.openInputStream(uri)?.use { ExifInterface(it) }
-                    val degrees = exif?.rotationDegrees?.toFloat() ?: 0f
-                    val flipped = exif?.isFlipped == true
-                    if (degrees != 0f || flipped) {
-                        val matrix = Matrix().apply {
-                            if (degrees != 0f) postRotate(degrees)
-                            if (flipped) postScale(-1f, 1f)
-                        }
-                        val corrected = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
-                        if (corrected !== bitmap) bitmap.recycle()
-                        bitmap = corrected
+                bitmap = decodePhoto(uri)
+                val folder = outputFolder()
+                tempFile = File(folder, "Xeven_Foto_${System.currentTimeMillis()}.jpg.tmp")
+                val finalFile = File(folder, tempFile.name.removeSuffix(".tmp"))
+                tempFile.outputStream().buffered().use { out ->
+                    if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 96, out)) {
+                        throw IllegalStateException("Encoder JPEG tidak dapat menyimpan foto")
                     }
-                    val file = File(outputFolder(), "Xeven_Foto_${System.currentTimeMillis()}.jpg")
-                    file.outputStream().use { out ->
-                        if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 94, out)) throw IllegalStateException("Gagal menyimpan JPEG")
-                    }
-                    outputFile = file
-                    runOnUiThread {
-                        setBusy(false, "Foto selesai ✓\nUkuran hasil: ${formatSize(file.length())}")
-                        shareResult()
-                    }
-                } finally { bitmap.recycle() }
+                    out.flush()
+                }
+                if (finalFile.exists()) finalFile.delete()
+                if (!tempFile.renameTo(finalFile)) {
+                    tempFile.copyTo(finalFile, overwrite = true)
+                    tempFile.delete()
+                }
+                if (!finalFile.exists() || finalFile.length() == 0L) {
+                    throw IllegalStateException("File hasil foto kosong")
+                }
+                outputFile = finalFile
+                runOnUiThread {
+                    setBusy(false, "Foto berhasil ✓\nResolusi: ${bitmap?.width} × ${bitmap?.height}\nUkuran: ${formatSize(finalFile.length())}")
+                    shareResult()
+                }
             } catch (e: Exception) {
-                runOnUiThread { setBusy(false, "Kompresi foto gagal: ${e.localizedMessage}") }
+                tempFile?.delete()
+                runOnUiThread {
+                    setBusy(false, "Foto gagal diproses: ${e.javaClass.simpleName}: ${e.localizedMessage ?: "kesalahan tidak diketahui"}")
+                }
+            } finally {
+                bitmap?.recycle()
             }
         }
     }
