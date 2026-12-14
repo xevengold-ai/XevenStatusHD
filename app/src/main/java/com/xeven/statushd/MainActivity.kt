@@ -303,12 +303,13 @@ class MainActivity : ComponentActivity() {
             var bitmap: Bitmap? = null
             var tempFile: File? = null
             try {
-                bitmap = decodePhoto(uri)
+                val decodedBitmap = decodePhoto(uri)
+                bitmap = decodedBitmap
                 val folder = outputFolder()
                 tempFile = File(folder, "Xeven_Foto_${System.currentTimeMillis()}.jpg.tmp")
                 val finalFile = File(folder, tempFile.name.removeSuffix(".tmp"))
                 tempFile.outputStream().buffered().use { out ->
-                    if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 96, out)) {
+                    if (!decodedBitmap.compress(Bitmap.CompressFormat.JPEG, 96, out)) {
                         throw IllegalStateException("Encoder JPEG tidak dapat menyimpan foto")
                     }
                     out.flush()
@@ -323,7 +324,7 @@ class MainActivity : ComponentActivity() {
                 }
                 outputFile = finalFile
                 runOnUiThread {
-                    setBusy(false, "Foto berhasil ✓\nResolusi: ${bitmap?.width} × ${bitmap?.height}\nUkuran: ${formatSize(finalFile.length())}")
+                    setBusy(false, "Foto berhasil ✓\nResolusi: ${decodedBitmap.width} × ${decodedBitmap.height}\nUkuran: ${formatSize(finalFile.length())}")
                     shareResult()
                 }
             } catch (e: Exception) {
