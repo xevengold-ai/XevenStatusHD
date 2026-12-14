@@ -4,6 +4,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
@@ -98,8 +99,8 @@ class MainActivity : ComponentActivity() {
         }
         videoButton = makeButton("PILIH VIDEO", blue) { pickVideo.launch("video/*") }
         photoButton = makeButton("PILIH FOTO", blue) { pickPhoto.launch("image/*") }
-        compressVideoButton = makeButton("KOMPRES VIDEO • TARGET 720p", purple) { compressVideo() }.apply { isEnabled = false }
-        compressPhotoButton = makeButton("KOMPRES FOTO • JPEG", purple) { compressPhoto() }.apply { isEnabled = false }
+        compressVideoButton = makeButton("OPTIMALKAN VIDEO • HINGGA 1080p", purple) { compressVideo() }.apply { isEnabled = false }
+        compressPhotoButton = makeButton("OPTIMALKAN FOTO • HD", purple) { compressPhoto() }.apply { isEnabled = false }
         historyButton = makeButton("LIHAT HASIL TERSIMPAN", 0xFF343454.toInt()) { showHistory() }
         status = TextView(this).apply {
             text = "Belum ada file dipilih.\n\nPilih foto atau video dari galeri."
@@ -109,7 +110,7 @@ class MainActivity : ComponentActivity() {
             setPadding(12, 20, 12, 20)
         }
         val note = TextView(this).apply {
-            text = "Privasi: file diproses langsung di perangkat. Hasil tersimpan di folder Movies/XevenStatusHD. Kualitas dan ukuran akhir bergantung pada file sumber dan perangkat."
+            text = "Pemrosesan dilakukan di perangkat. Video ditargetkan maksimal 1080p tanpa memperbesar sumber beresolusi rendah. Foto disimpan JPEG kualitas 94 dengan sisi maksimal 3072 px. WhatsApp dapat mengompres ulang saat status diunggah."
             textSize = 11f
             setTextColor(0xFF9CA3AF.toInt())
             gravity = Gravity.CENTER
@@ -148,15 +149,24 @@ class MainActivity : ComponentActivity() {
         try {
             outputFile = File(outputFolder(), "Xeven_Video_${System.currentTimeMillis()}.mp4")
             setBusy(true, "Sedang memproses video…\nWaktu proses bergantung pada durasi dan kemampuan HP.")
+            // Keep the source height when it is below 1080p; never upscale a small video.
+            val retriever = MediaMetadataRetriever()
+            val targetHeight = try {
+                retriever.setDataSource(this, uri)
+                val sourceHeight = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+                    ?.toIntOrNull() ?: 1080
+                sourceHeight.coerceAtMost(1080).coerceAtLeast(240)
+            } finally {
+                retriever.release()
+            }
             val edited = EditedMediaItem.Builder(MediaItem.fromUri(uri))
-                .setEffects(Effects(emptyList(), listOf(Presentation.createForHeight(720))))
+                .setEffects(Effects(emptyList(), listOf(Presentation.createForHeight(targetHeight))))
                 .build()
-            // Request a high-quality, WhatsApp-friendly H.264 encode.
-            // Android may clamp the requested bitrate to the device encoder's supported range.
+            // Request high-quality H.264 for status sharing. Device encoders may clamp this value.
             val encoderFactory = DefaultEncoderFactory.Builder(this)
                 .setRequestedVideoEncoderSettings(
                     VideoEncoderSettings.Builder()
-                        .setBitrate(5_500_000)
+                        .setBitrate(8_000_000)
                         .build()
                 )
                 .build()
@@ -191,7 +201,7 @@ class MainActivity : ComponentActivity() {
                 resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
                     ?: throw IllegalStateException("Foto tidak dapat dibuka")
                 var sample = 1
-                while (bounds.outWidth / sample > 2560 || bounds.outHeight / sample > 2560) sample *= 2
+                while (bounds.outWidth / sample > 3072 || bounds.outHeight / sample > 3072) sample *= 2
                 val options = BitmapFactory.Options().apply { inSampleSize = sample }
                 var bitmap = resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
                     ?: throw IllegalStateException("Format foto tidak didukung")
@@ -212,7 +222,7 @@ class MainActivity : ComponentActivity() {
                     }
                     val file = File(outputFolder(), "Xeven_Foto_${System.currentTimeMillis()}.jpg")
                     file.outputStream().use { out ->
-                        if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 86, out)) throw IllegalStateException("Gagal menyimpan JPEG")
+                        if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 94, out)) throw IllegalStateException("Gagal menyimpan JPEG")
                     }
                     outputFile = file
                     runOnUiThread {
