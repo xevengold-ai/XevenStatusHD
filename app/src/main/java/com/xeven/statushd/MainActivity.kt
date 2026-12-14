@@ -206,19 +206,18 @@ class MainActivity : ComponentActivity() {
                 var bitmap = resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
                     ?: throw IllegalStateException("Format foto tidak didukung")
                 try {
-                    val orientation = resolver.openInputStream(uri)?.use { ExifInterface(it).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL) }
-                        ?: ExifInterface.ORIENTATION_NORMAL
-                    val degrees = when (orientation) {
-                        ExifInterface.ORIENTATION_ROTATE_90 -> 90f
-                        ExifInterface.ORIENTATION_ROTATE_180 -> 180f
-                        ExifInterface.ORIENTATION_ROTATE_270 -> 270f
-                        else -> 0f
-                    }
-                    if (degrees != 0f) {
-                        val matrix = Matrix().apply { postRotate(degrees) }
-                        val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
-                        if (rotated !== bitmap) bitmap.recycle()
-                        bitmap = rotated
+                    // Respect EXIF rotation and mirrored orientations.
+                    val exif = resolver.openInputStream(uri)?.use { ExifInterface(it) }
+                    val degrees = exif?.rotationDegrees?.toFloat() ?: 0f
+                    val flipped = exif?.isFlipped == true
+                    if (degrees != 0f || flipped) {
+                        val matrix = Matrix().apply {
+                            if (degrees != 0f) postRotate(degrees)
+                            if (flipped) postScale(-1f, 1f)
+                        }
+                        val corrected = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+                        if (corrected !== bitmap) bitmap.recycle()
+                        bitmap = corrected
                     }
                     val file = File(outputFolder(), "Xeven_Foto_${System.currentTimeMillis()}.jpg")
                     file.outputStream().use { out ->
@@ -255,7 +254,14 @@ class MainActivity : ComponentActivity() {
             putExtra(Intent.EXTRA_STREAM, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        startActivity(Intent.createChooser(intent, "Bagikan hasil melalui"))
+        // Open WhatsApp directly when installed; otherwise use the system share sheet.
+        try {
+            intent.setPackage("com.whatsapp")
+            startActivity(intent)
+        } catch (_: android.content.ActivityNotFoundException) {
+            intent.setPackage(null)
+            startActivity(Intent.createChooser(intent, "Bagikan hasil melalui"))
+        }
     }
 
     private fun showHistory() {
